@@ -11,4 +11,8 @@
     <PackageReference Include="MySqlConnector" Version="3.0.0" />
   </ItemGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="..\database\schema.sql" LogicalName="schema.sql" Link="database\schema.sql" />
+  </ItemGroup>
+
 </Project>

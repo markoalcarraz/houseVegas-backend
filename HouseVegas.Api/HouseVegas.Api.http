@@ -1,0 +1,47 @@
+### Pruebas manuales desde Visual Studio (botón "Enviar solicitud" sobre cada bloque).
+### Requiere la API corriendo (F5) y la misma ApiKey que appsettings.Development.json.
+
+@host = http://localhost:5209
+@apiKey = dev-only-change-me
+
+### Estado
+GET {{host}}/health
+
+### Enviar una habitación nueva (repetir la misma petición devuelve "duplicate")
+POST {{host}}/api/sync/push
+X-Api-Key: {{apiKey}}
+Content-Type: application/json
+
+{
+  "deviceId": "visual-studio",
+  "mutations": [
+    {
+      "idempotencyKey": "11111111-1111-4111-8111-111111111111",
+      "entity": "rooms",
+      "entityId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "op": "upsert",
+      "baseVersion": 0,
+      "payload": {
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "createdAt": 1765400000000,
+        "updatedAt": 1765400000000,
+        "deletedAt": null,
+        "floor": 1,
+        "code": "101",
+        "type": "Simple",
+        "monthlyRateCents": 50000,
+        "nightlyRateCents": 6000,
+        "hourlyRateCents": null,
+        "blockStatus": null,
+        "notes": ""
+      }
+    }
+  ]
+}
+
+### Descargar cambios desde el cursor 0
+GET {{host}}/api/sync/pull?since=0&limit=500
+X-Api-Key: {{apiKey}}
+
+### Sin API key -> 401
+GET {{host}}/api/sync/pull

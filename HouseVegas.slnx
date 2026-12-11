@@ -1,4 +1,8 @@
 <Solution>
-  <Project Path="HouseVegas.Api.Tests/HouseVegas.Api.Tests.csproj" />
+  <Folder Name="/Solution Items/">
+    <File Path="README.md" />
+    <File Path="database/schema.sql" />
+  </Folder>
   <Project Path="HouseVegas.Api/HouseVegas.Api.csproj" />
+  <Project Path="HouseVegas.Api.Tests/HouseVegas.Api.Tests.csproj" />
 </Solution>

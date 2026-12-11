@@ -34,6 +34,19 @@ public class EntitiesTests
     }
 
     [Fact]
+    public void Schema_is_embedded_and_covers_every_sync_entity()
+    {
+        using var s = typeof(Db).Assembly.GetManifestResourceStream("schema.sql");
+        Assert.NotNull(s);
+        var sql = new StreamReader(s).ReadToEnd();
+        foreach (var e in Entities.ByName.Values)
+        {
+            Assert.Contains($"CREATE TABLE IF NOT EXISTS {e.Table} (", sql);
+            foreach (var c in e.Cols) Assert.Matches($@"\n\s+{c.Name}\s", sql);
+        }
+    }
+
+    [Fact]
     public void Payload_is_type_checked()
     {
         var id = Guid.NewGuid().ToString();

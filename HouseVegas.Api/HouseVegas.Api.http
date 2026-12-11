@@ -1,15 +1,32 @@
 ### Pruebas manuales desde Visual Studio (botón "Enviar solicitud" sobre cada bloque).
-### Requiere la API corriendo (F5) y la misma ApiKey que appsettings.Development.json.
+### Requiere la API corriendo (F5). Primero ejecuta "Login" y copia el token en @token.
 
 @host = http://localhost:5209
-@apiKey = dev-only-change-me
+@token = PEGAR_TOKEN_AQUI
 
 ### Estado
 GET {{host}}/health
 
+### Login (admin inicial de appsettings.Development.json)
+POST {{host}}/api/auth/login
+Content-Type: application/json
+
+{ "username": "admin", "password": "Vegas2026!" }
+
+### Usuarios (solo admin)
+GET {{host}}/api/users
+Authorization: Bearer {{token}}
+
+### Crear operador
+POST {{host}}/api/users
+Authorization: Bearer {{token}}
+Content-Type: application/json
+
+{ "username": "recepcion", "password": "Recepcion2026!", "role": "operator" }
+
 ### Enviar una habitación nueva (repetir la misma petición devuelve "duplicate")
 POST {{host}}/api/sync/push
-X-Api-Key: {{apiKey}}
+Authorization: Bearer {{token}}
 Content-Type: application/json
 
 {
@@ -41,7 +58,7 @@ Content-Type: application/json
 
 ### Descargar cambios desde el cursor 0
 GET {{host}}/api/sync/pull?since=0&limit=500
-X-Api-Key: {{apiKey}}
+Authorization: Bearer {{token}}
 
-### Sin API key -> 401
+### Sin token -> 401
 GET {{host}}/api/sync/pull

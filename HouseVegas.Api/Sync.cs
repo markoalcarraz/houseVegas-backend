@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text.Json;
 using MySqlConnector;
 
@@ -23,9 +24,9 @@ public static class Sync
 
     public static void Map(IEndpointRouteBuilder app)
     {
-        var g = app.MapGroup("/api/sync");
+        var g = app.MapGroup("/api/sync").RequireAuthorization();
 
-        g.MapPost("/push", async (PushRequest req, MySqlDataSource ds) =>
+        g.MapPost("/push", async (PushRequest req, ClaimsPrincipal user, MySqlDataSource ds) =>
         {
             if (string.IsNullOrWhiteSpace(req.DeviceId) || req.DeviceId.Length > 64)
                 return Results.BadRequest("deviceId inválido");
@@ -33,7 +34,8 @@ public static class Sync
                 return Results.BadRequest($"Entre 0 y {MaxBatch} mutaciones por lote");
             var results = new List<MutationResult>();
             // In order: the client's queue order is causal.
-            foreach (var m in req.Mutations) results.Add(await ApplyAsync(ds, req.DeviceId, m));
+            var isAdmin = user.IsInRole(Auth.Admin);
+            foreach (var m in req.Mutations) results.Add(await ApplyAsync(ds, req.DeviceId, m, isAdmin));
             return Results.Ok(new { results });
         });
 
@@ -44,7 +46,7 @@ public static class Sync
         });
     }
 
-    public static async Task<MutationResult> ApplyAsync(MySqlDataSource ds, string deviceId, Mutation m)
+    public static async Task<MutationResult> ApplyAsync(MySqlDataSource ds, string deviceId, Mutation m, bool isAdmin)
     {
         if (!Guid.TryParse(m.IdempotencyKey, out _) || !Guid.TryParse(m.EntityId, out _))
             return new(m.IdempotencyKey, "rejected", Error: "idempotencyKey/entityId deben ser UUID");
@@ -72,6 +74,10 @@ public static class Sync
             return new(m.IdempotencyKey, "conflict", cur, "Modificado en otro dispositivo",
                 await ReadRowAsync(conn, tx, e, m.EntityId));
 
+        if (current is not null && e.AppendOnly)
+            return new(m.IdempotencyKey, "rejected", Error: "Los registros contables no se modifican; anúlalos");
+        var existing = current is null ? null : await ReadRowAsync(conn, tx, e, m.EntityId);
+
         // 3. Validate (trust boundary).
         Dictionary<string, object?> values;
         try
@@ -80,7 +86,15 @@ public static class Sync
             if ((string)values["id"]! != m.EntityId) throw new BadPayloadException("id no coincide con entityId");
         }
         catch (BadPayloadException ex) { return new(m.IdempotencyKey, "rejected", Error: ex.Message); }
-        if (m.Op != "delete" && e.Validate(values) is { } error) return new(m.IdempotencyKey, "rejected", Error: error);
+        try
+        {
+            var ctx = new WriteContext(conn, tx, m.EntityId, values, existing, isAdmin, m.Op == "delete");
+            if (e.Rule is not null && await e.Rule(ctx) is { } error) return new(m.IdempotencyKey, "rejected", Error: error);
+        }
+        catch (MySqlException ex) when (DataErrors.Contains(ex.ErrorCode))
+        {
+            return new(m.IdempotencyKey, "rejected", Error: ex.Message);
+        }
 
         // 4. Write with a new global version. The counter row lock serializes writers until commit,
         //    so versions become visible in order and pull cursors never skip a change.
@@ -106,9 +120,15 @@ public static class Sync
         catch (MySqlException ex) when (DataErrors.Contains(ex.ErrorCode))
         {
             await tx.RollbackAsync();
-            var msg = ex.ErrorCode == MySqlErrorCode.DuplicateKeyEntry && e == Entities.Rooms
-                ? $"Ya existe la habitación {values["code"]}"
-                : ex.Message;
+            var msg = (ex.ErrorCode, e.Name) switch
+            {
+                (MySqlErrorCode.DuplicateKeyEntry, "rooms") => $"Ya existe la habitación {values["code"]}",
+                (MySqlErrorCode.DuplicateKeyEntry, "occupants") => "Ya existe un ocupante con ese documento",
+                (MySqlErrorCode.DuplicateKeyEntry, "charges" or "payments") => "Ese registro ya fue anulado",
+                (MySqlErrorCode.NoReferencedRow2, _) => "Falta un registro relacionado (habitación, ocupante o contrato)",
+                ((MySqlErrorCode)3819, _) => "Valor fuera de los permitidos",
+                _ => ex.Message,
+            };
             return new(m.IdempotencyKey, "rejected", Error: msg);
         }
     }

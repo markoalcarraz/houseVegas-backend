@@ -1,38 +1,69 @@
-using System.Security.Cryptography;
-using System.Text;
+using System.Threading.RateLimiting;
 using HouseVegas.Api;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.IdentityModel.Tokens;
 using MySqlConnector;
 
 var builder = WebApplication.CreateBuilder(args);
+var config = builder.Configuration;
 
-var connectionString = builder.Configuration.GetConnectionString("Default")
+var connectionString = config.GetConnectionString("Default")
     ?? throw new InvalidOperationException("Falta ConnectionStrings:Default");
-var apiKey = builder.Configuration["ApiKey"];
-if (string.IsNullOrWhiteSpace(apiKey)) throw new InvalidOperationException("Falta ApiKey");
-var apiKeyBytes = Encoding.UTF8.GetBytes(apiKey);
+var signingKey = Auth.SigningKey(config);
 
 builder.Services.AddSingleton(new MySqlDataSource(connectionString));
+
+builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(o =>
+{
+    o.MapInboundClaims = false;
+    o.TokenValidationParameters = new TokenValidationParameters
+    {
+        ValidateIssuer = false,
+        ValidateAudience = false,
+        IssuerSigningKey = signingKey,
+        NameClaimType = "name",
+        RoleClaimType = "role",
+    };
+    o.Events = new JwtBearerEvents
+    {
+        OnTokenValidated = async ctx =>
+        {
+            var ds = ctx.HttpContext.RequestServices.GetRequiredService<MySqlDataSource>();
+            if (!await Auth.IsStillValidAsync(ds, ctx.Principal!)) ctx.Fail("Usuario desactivado o rol cambiado");
+        },
+    };
+});
+builder.Services.AddAuthorization();
+
+// Brute-force guard on login: 10 attempts per minute per IP.
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.AddPolicy(Auth.LoginRateLimit, ctx => RateLimitPartition.GetFixedWindowLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+        _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(1) }));
+});
+
+// Web client (Flutter web). Bearer tokens, no cookies, so origins only need to be listed.
+var origins = config.GetSection("Cors:Origins").Get<string[]>() ?? [];
+builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
+{
+    if (origins.Contains("*")) p.AllowAnyOrigin(); else p.WithOrigins(origins);
+    p.AllowAnyHeader().AllowAnyMethod();
+}));
 
 var app = builder.Build();
 
 await Db.EnsureSchemaAsync(connectionString);
+await Auth.EnsureAdminAsync(app.Services.GetRequiredService<MySqlDataSource>(), config);
 
-// ponytail: one shared API key per installation; replaced by JWT + roles in H6.
-app.Use(async (ctx, next) =>
-{
-    if (ctx.Request.Path.StartsWithSegments("/api"))
-    {
-        var sent = Encoding.UTF8.GetBytes(ctx.Request.Headers["X-Api-Key"].ToString());
-        if (!CryptographicOperations.FixedTimeEquals(sent, apiKeyBytes))
-        {
-            ctx.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            return;
-        }
-    }
-    await next();
-});
+app.UseCors();
+app.UseRateLimiter();
+app.UseAuthentication();
+app.UseAuthorization();
 
 app.MapGet("/health", () => Results.Ok(new { ok = true }));
+Auth.Map(app);
 Sync.Map(app);
 
 app.Run();

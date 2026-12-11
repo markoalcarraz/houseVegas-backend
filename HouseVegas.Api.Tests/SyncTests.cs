@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using HouseVegas.Api;
@@ -17,7 +18,7 @@ public sealed class MySqlFactAttribute : FactAttribute
 
 public class SyncTests : IDisposable
 {
-    const string Key = "test-key";
+    const string AdminPassword = "admin-pass-123";
     readonly WebApplicationFactory<Program>? _factory;
     readonly HttpClient? _http;
 
@@ -35,47 +36,94 @@ public class SyncTests : IDisposable
         _factory = new WebApplicationFactory<Program>().WithWebHostBuilder(b =>
         {
             b.UseSetting("ConnectionStrings:Default", MySqlFactAttribute.Conn);
-            b.UseSetting("ApiKey", Key);
+            b.UseSetting("Jwt:Key", "test-key-test-key-test-key-test-key-0123");
+            b.UseSetting("Admin:Username", "admin");
+            b.UseSetting("Admin:Password", AdminPassword);
         });
-        _http = _factory.CreateClient();
-        _http.DefaultRequestHeaders.Add("X-Api-Key", Key);
+        _http = Login("admin", AdminPassword).Result;
     }
 
     public void Dispose() { _http?.Dispose(); _factory?.Dispose(); }
 
-    static Mutation M(string id, long baseVersion, JsonElement payload, string? key = null, string op = "upsert") =>
-        new(key ?? Guid.NewGuid().ToString(), "rooms", id, op, baseVersion, payload);
-
-    async Task<List<MutationResult>> Push(string device, params Mutation[] ms)
+    async Task<HttpClient> Login(string user, string password)
     {
-        var res = await _http!.PostAsJsonAsync("/api/sync/push", new PushRequest(device, [.. ms]));
+        var http = _factory!.CreateClient();
+        var res = await http.PostAsJsonAsync("/api/auth/login", new LoginRequest(user, password));
+        res.EnsureSuccessStatusCode();
+        var login = (await res.Content.ReadFromJsonAsync<LoginResponse>())!;
+        http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", login.Token);
+        return http;
+    }
+
+    static Mutation M(string entity, string id, long baseVersion, JsonElement payload, string? key = null, string op = "upsert") =>
+        new(key ?? Guid.NewGuid().ToString(), entity, id, op, baseVersion, payload);
+
+    static Mutation R(string id, long baseVersion, JsonElement payload, string? key = null, string op = "upsert") =>
+        M("rooms", id, baseVersion, payload, key, op);
+
+    static string Id() => Guid.NewGuid().ToString();
+
+    static long Ms(DateTime d) => new DateTimeOffset(d, TimeSpan.Zero).ToUnixTimeMilliseconds();
+
+    static JsonElement Json(Dictionary<string, object?> d)
+    {
+        d["createdAt"] = d["updatedAt"] = 1765000000000;
+        d.TryAdd("deletedAt", null);
+        return JsonSerializer.SerializeToElement(d);
+    }
+
+    static JsonElement Occupant(string id, string doc) => Json(new()
+    {
+        ["id"] = id, ["fullName"] = "Ana Pérez", ["docType"] = "DNI", ["docNumber"] = doc, ["phone"] = "", ["email"] = "",
+    });
+
+    static JsonElement Contract(string id, string room, string occ, DateTime start, DateTime? end, string status = "reserved",
+        string cycle = "nightly") => Json(new()
+    {
+        ["id"] = id, ["roomId"] = room, ["occupantId"] = occ, ["status"] = status, ["billingCycle"] = cycle,
+        ["startAt"] = Ms(start), ["endAt"] = end is null ? null : Ms(end.Value), ["rateCents"] = 6000L, ["depositCents"] = 0L,
+        ["checkedInAt"] = null, ["checkedOutAt"] = null,
+    });
+
+    static JsonElement Payment(string id, string contract, long amount, string? voids = null) => Json(new()
+    {
+        ["id"] = id, ["contractId"] = contract, ["amountCents"] = amount, ["method"] = "cash", ["paidAt"] = 1765000000000,
+        ["reference"] = "", ["voidsPaymentId"] = voids,
+    });
+
+    async Task<List<MutationResult>> Push(HttpClient http, string device, params Mutation[] ms)
+    {
+        var res = await http.PostAsJsonAsync("/api/sync/push", new PushRequest(device, [.. ms]));
         res.EnsureSuccessStatusCode();
         var body = await res.Content.ReadFromJsonAsync<JsonElement>();
         return body.GetProperty("results").Deserialize<List<MutationResult>>(JsonSerializerOptions.Web)!;
     }
 
+    Task<List<MutationResult>> Push(string device, params Mutation[] ms) => Push(_http!, device, ms);
+
     async Task<PullResponse> Pull(long since, int limit = 500) =>
         (await _http!.GetFromJsonAsync<PullResponse>($"/api/sync/pull?since={since}&limit={limit}"))!;
 
     [MySqlFact]
-    public async Task Requires_api_key()
+    public async Task Requires_valid_login()
     {
         using var anon = _factory!.CreateClient();
         Assert.Equal(HttpStatusCode.Unauthorized, (await anon.GetAsync("/api/sync/pull")).StatusCode);
+        var bad = await anon.PostAsJsonAsync("/api/auth/login", new LoginRequest("admin", "wrong-password"));
+        Assert.Equal(HttpStatusCode.Unauthorized, bad.StatusCode);
     }
 
     [MySqlFact]
     public async Task Push_is_idempotent_and_pull_returns_changes_in_order()
     {
-        var a = Guid.NewGuid().ToString();
-        var b = Guid.NewGuid().ToString();
-        var key = Guid.NewGuid().ToString();
+        var a = Id();
+        var b = Id();
+        var key = Id();
 
-        var r = await Push("dev1", M(a, 0, Room(a, "101", 1), key), M(b, 0, Room(b, "102", 1)));
+        var r = await Push("dev1", R(a, 0, Room(a, "101", 1), key), R(b, 0, Room(b, "102", 1)));
         Assert.All(r, x => Assert.Equal("applied", x.Status));
 
-        // Retry of the same mutation (lost response) -> no duplicate write.
-        var retry = await Push("dev1", M(a, 0, Room(a, "101", 1), key));
+        var retry = await Push("dev1", R(a, 0, Room(a, "101", 1), key));
         Assert.Equal(("duplicate", r[0].Version), (retry[0].Status, retry[0].Version));
 
         var page1 = await Pull(0, limit: 1);
@@ -90,37 +138,91 @@ public class SyncTests : IDisposable
     [MySqlFact]
     public async Task Same_device_sequential_edits_do_not_conflict_but_other_device_does()
     {
-        var id = Guid.NewGuid().ToString();
-        // Created and edited offline: both queued with baseVersion 0.
-        var r = await Push("dev1", M(id, 0, Room(id, "201", 2)), M(id, 0, Room(id, "201", 2, ("notes", "editada"))));
+        var id = Id();
+        var r = await Push("dev1", R(id, 0, Room(id, "201", 2)), R(id, 0, Room(id, "201", 2, extra: ("notes", "editada"))));
         Assert.All(r, x => Assert.Equal("applied", x.Status));
 
-        var stale = await Push("dev2", M(id, r[0].Version!.Value, Room(id, "201", 2, ("notes", "otro"))));
+        var stale = await Push("dev2", R(id, r[0].Version!.Value, Room(id, "201", 2, extra: ("notes", "otro"))));
         Assert.Equal("conflict", stale[0].Status);
         Assert.Equal("editada", stale[0].ServerRow!["notes"]!.ToString());
 
-        var fresh = await Push("dev2", M(id, r[1].Version!.Value, Room(id, "201", 2, ("notes", "otro"))));
+        var fresh = await Push("dev2", R(id, r[1].Version!.Value, Room(id, "201", 2, extra: ("notes", "otro"))));
         Assert.Equal("applied", fresh[0].Status);
     }
 
     [MySqlFact]
     public async Task Rejects_invalid_rooms_and_duplicate_codes_but_allows_reuse_after_delete()
     {
-        var a = Guid.NewGuid().ToString();
-        var b = Guid.NewGuid().ToString();
-        var c = Guid.NewGuid().ToString();
-        Assert.Equal("rejected", (await Push("dev1", M(a, 0, Room(a, floor: 9))))[0].Status);
+        var a = Id();
+        var b = Id();
+        var c = Id();
+        Assert.Equal("rejected", (await Push("dev1", R(a, 0, Room(a, floor: 9))))[0].Status);
 
-        Assert.Equal("applied", (await Push("dev1", M(a, 0, Room(a, "301"))))[0].Status);
-        var dup = await Push("dev1", M(b, 0, Room(b, "301")));
+        Assert.Equal("applied", (await Push("dev1", R(a, 0, Room(a, "301"))))[0].Status);
+        var dup = await Push("dev1", R(b, 0, Room(b, "301")));
         Assert.Equal("rejected", dup[0].Status);
         Assert.Contains("301", dup[0].Error);
 
-        var del = await Push("dev1", M(a, 0, Room(a, "301", extra: ("deletedAt", 1765000001000)), op: "delete"));
+        var del = await Push("dev1", R(a, 0, Room(a, "301", extra: ("deletedAt", 1765000001000)), op: "delete"));
         Assert.Equal("applied", del[0].Status);
-        Assert.Equal("applied", (await Push("dev1", M(c, 0, Room(c, "301"))))[0].Status);
+        Assert.Equal("applied", (await Push("dev1", R(c, 0, Room(c, "301"))))[0].Status);
 
         var deleted = (await Pull(0)).Changes.Single(x => x.Data["id"]!.ToString() == a);
         Assert.NotNull(deleted.Data["deletedAt"]);
+    }
+
+    [MySqlFact]
+    public async Task Contracts_cannot_overlap_in_the_same_room()
+    {
+        var (room, occ) = (Id(), Id());
+        var d = new DateTime(2027, 1, 10, 14, 0, 0, DateTimeKind.Utc);
+        await Push("dev1", R(room, 0, Room(room, "401", 4)), M("occupants", occ, 0, Occupant(occ, "12345678")));
+
+        var c1 = Id();
+        Assert.Equal("applied", (await Push("dev1", M("contracts", c1, 0, Contract(c1, room, occ, d, d.AddDays(3)))))[0].Status);
+
+        var c2 = Id();
+        var clash = await Push("dev1", M("contracts", c2, 0, Contract(c2, room, occ, d.AddDays(2), d.AddDays(5))));
+        Assert.Equal("rejected", clash[0].Status);
+
+        // Back-to-back is fine: [start, end) intervals.
+        Assert.Equal("applied", (await Push("dev1", M("contracts", c2, 0, Contract(c2, room, occ, d.AddDays(3), d.AddDays(5)))))[0].Status);
+
+        // Open-ended monthly lease blocks everything after it.
+        var c3 = Id();
+        Assert.Equal("rejected", (await Push("dev1",
+            M("contracts", c3, 0, Contract(c3, room, occ, d.AddDays(-30), null, cycle: "monthly"))))[0].Status);
+    }
+
+    [MySqlFact]
+    public async Task Ledger_is_append_only_and_voids_need_admin()
+    {
+        var (room, occ, contract) = (Id(), Id(), Id());
+        var d = new DateTime(2027, 2, 1, 0, 0, 0, DateTimeKind.Utc);
+        await Push("dev1", R(room, 0, Room(room, "501", 5)), M("occupants", occ, 0, Occupant(occ, "87654321")),
+            M("contracts", contract, 0, Contract(contract, room, occ, d, null, "active", "monthly")));
+
+        var p = Id();
+        Assert.Equal("applied", (await Push("dev1", M("payments", p, 0, Payment(p, contract, 50000))))[0].Status);
+        var edit = await Push("dev1", M("payments", p, 0, Payment(p, contract, 1)));
+        Assert.Equal("rejected", edit[0].Status);
+
+        // Operator cannot void; admin can, once, for the same amount.
+        await _http!.PostAsJsonAsync("/api/users", new CreateUserRequest("oper", "oper-pass-123", Auth.Operator));
+        using var oper = await Login("oper", "oper-pass-123");
+        var v = Id();
+        Assert.Equal("rejected", (await Push(oper, "dev1", M("payments", v, 0, Payment(v, contract, 50000, voids: p))))[0].Status);
+        Assert.Equal("rejected", (await Push("dev1", M("payments", v, 0, Payment(v, contract, 100, voids: p))))[0].Status);
+        Assert.Equal("applied", (await Push("dev1", M("payments", v, 0, Payment(v, contract, 50000, voids: p))))[0].Status);
+        var v2 = Id();
+        Assert.Equal("rejected", (await Push("dev1", M("payments", v2, 0, Payment(v2, contract, 50000, voids: p))))[0].Status);
+
+        // Operator may change a room's block but not create rooms.
+        var r2 = Id();
+        Assert.Equal("rejected", (await Push(oper, "dev2", R(r2, 0, Room(r2, "502", 5))))[0].Status);
+        var roomRow = (await Pull(0)).Changes.Single(x => x.Data["id"]!.ToString() == room).Data;
+        var block = await Push(oper, "dev2", R(room, Convert.ToInt64(roomRow["version"]!.ToString()),
+            Room(room, "501", 5, extra: ("blockStatus", "cleaningOrTurnover"))));
+        Assert.Equal("applied", block[0].Status);
     }
 }

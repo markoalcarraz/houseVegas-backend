@@ -47,6 +47,17 @@ public class EntitiesTests
     }
 
     [Fact]
+    public void Passwords_hash_and_verify()
+    {
+        var h = Passwords.Hash("Vegas2026!");
+        Assert.StartsWith("pbkdf2$", h);
+        Assert.NotEqual(h, Passwords.Hash("Vegas2026!")); // salted
+        Assert.True(Passwords.Verify("Vegas2026!", h));
+        Assert.False(Passwords.Verify("vegas2026!", h));
+        Assert.False(Passwords.Verify("x", "garbage"));
+    }
+
+    [Fact]
     public void Payload_is_type_checked()
     {
         var id = Guid.NewGuid().ToString();

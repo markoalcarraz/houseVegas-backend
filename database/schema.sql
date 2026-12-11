@@ -29,6 +29,18 @@ CREATE TABLE IF NOT EXISTS processed_mutations (
   processed_at    DATETIME(3) NOT NULL DEFAULT (UTC_TIMESTAMP(3))
 );
 
+-- ---------- usuarios (login de la app) ----------
+-- El primer administrador se crea al arrancar desde Admin:Username / Admin:Password.
+
+CREATE TABLE IF NOT EXISTS users (
+  id            CHAR(36)     PRIMARY KEY,
+  username      VARCHAR(40)  NOT NULL UNIQUE,
+  password_hash VARCHAR(200) NOT NULL,                -- pbkdf2$iteraciones$sal$hash
+  role          VARCHAR(10)  NOT NULL CHECK (role IN ('admin', 'operator')),
+  active        BOOLEAN      NOT NULL DEFAULT TRUE,
+  created_at    DATETIME(3)  NOT NULL DEFAULT (UTC_TIMESTAMP(3))
+);
+
 -- ---------- habitaciones (piso 1..6) ----------
 
 CREATE TABLE IF NOT EXISTS rooms (

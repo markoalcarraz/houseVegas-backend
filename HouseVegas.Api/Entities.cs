@@ -1,4 +1,5 @@
 using System.Text.Json;
+using MySqlConnector;
 
 namespace HouseVegas.Api;
 
@@ -7,7 +8,19 @@ public enum ColKind { Text, Int, Bool, Time }
 /// <summary>Maps a camelCase JSON field from the app to a snake_case column.</summary>
 public record Col(string Json, string Name, ColKind Kind, bool Nullable = false);
 
-public record EntityDef(string Name, Col[] Cols, Func<IReadOnlyDictionary<string, object?>, string?> Validate)
+/// <summary>Everything a server rule may need while the row is locked inside the push transaction.</summary>
+public record WriteContext(
+    MySqlConnection Conn,
+    MySqlTransaction Tx,
+    string Id,
+    Dictionary<string, object?> Values,
+    Dictionary<string, object?>? Existing,
+    bool IsAdmin,
+    bool IsDelete);
+
+/// <param name="Rule">Returns an error message (-> "rejected") or null.</param>
+/// <param name="AppendOnly">Ledger rows: insert once, never modified.</param>
+public record EntityDef(string Name, Col[] Cols, Func<WriteContext, Task<string?>>? Rule = null, bool AppendOnly = false)
 {
     public string Table => Name;
 }
@@ -15,8 +28,9 @@ public record EntityDef(string Name, Col[] Cols, Func<IReadOnlyDictionary<string
 public class BadPayloadException(string message) : Exception(message);
 
 /// <summary>
-/// Sync-able entities. Only those listed here are accepted by /api/sync.
-/// Validation mirrors app/lib/domain/rules.dart; the server is authoritative.
+/// Sync-able entities and their server rules. The server is authoritative; the app mirrors these
+/// rules in lib/domain/rules.dart for offline UX. Enum values and ranges are also enforced by CHECKs
+/// in database/schema.sql.
 /// </summary>
 public static class Entities
 {
@@ -42,10 +56,85 @@ public static class Entities
         new("hourlyRateCents", "hourly_rate_cents", ColKind.Int, Nullable: true),
         new("blockStatus", "block_status", ColKind.Text, Nullable: true),
         new("notes", "notes", ColKind.Text),
-    ], ValidateRoom);
+    ], RoomRule);
 
+    public static readonly EntityDef Occupants = new("occupants",
+    [
+        .. Common,
+        new("fullName", "full_name", ColKind.Text),
+        new("docType", "doc_type", ColKind.Text),
+        new("docNumber", "doc_number", ColKind.Text),
+        new("phone", "phone", ColKind.Text),
+        new("email", "email", ColKind.Text),
+    ], ctx => Task.FromResult(
+        string.IsNullOrWhiteSpace((string)ctx.Values["fullName"]!) || string.IsNullOrWhiteSpace((string)ctx.Values["docNumber"]!)
+            ? "Nombre y documento son obligatorios"
+            : null));
+
+    public static readonly EntityDef Contracts = new("contracts",
+    [
+        .. Common,
+        new("roomId", "room_id", ColKind.Text),
+        new("occupantId", "occupant_id", ColKind.Text),
+        new("status", "status", ColKind.Text),
+        new("billingCycle", "billing_cycle", ColKind.Text),
+        new("startAt", "start_at", ColKind.Time),
+        new("endAt", "end_at", ColKind.Time, Nullable: true),
+        new("rateCents", "rate_cents", ColKind.Int),
+        new("depositCents", "deposit_cents", ColKind.Int),
+        new("checkedInAt", "checked_in_at", ColKind.Time, Nullable: true),
+        new("checkedOutAt", "checked_out_at", ColKind.Time, Nullable: true),
+    ], ContractRule);
+
+    public static readonly EntityDef Charges = new("charges",
+    [
+        .. Common,
+        new("contractId", "contract_id", ColKind.Text),
+        new("type", "type", ColKind.Text),
+        new("period", "period", ColKind.Text),
+        new("amountCents", "amount_cents", ColKind.Int),
+        new("dueDate", "due_date", ColKind.Time, Nullable: true),
+        new("description", "description", ColKind.Text),
+        new("voidsChargeId", "voids_charge_id", ColKind.Text, Nullable: true),
+    ], ctx => LedgerRule(ctx, "charges", "voidsChargeId", "voids_charge_id"), AppendOnly: true);
+
+    public static readonly EntityDef Payments = new("payments",
+    [
+        .. Common,
+        new("contractId", "contract_id", ColKind.Text),
+        new("amountCents", "amount_cents", ColKind.Int),
+        new("method", "method", ColKind.Text),
+        new("paidAt", "paid_at", ColKind.Time),
+        new("reference", "reference", ColKind.Text),
+        new("voidsPaymentId", "voids_payment_id", ColKind.Text, Nullable: true),
+    ], ctx => LedgerRule(ctx, "payments", "voidsPaymentId", "voids_payment_id"), AppendOnly: true);
+
+    public static readonly EntityDef MeterReadings = new("meter_readings",
+    [
+        .. Common,
+        new("roomId", "room_id", ColKind.Text),
+        new("meter", "meter", ColKind.Text),
+        new("valueMilli", "value_milli", ColKind.Int),
+        new("readAt", "read_at", ColKind.Time),
+    ], MeterRule);
+
+    public static readonly EntityDef MaintenanceTickets = new("maintenance_tickets",
+    [
+        .. Common,
+        new("roomId", "room_id", ColKind.Text),
+        new("title", "title", ColKind.Text),
+        new("description", "description", ColKind.Text),
+        new("priority", "priority", ColKind.Text),
+        new("status", "status", ColKind.Text),
+        new("blocksRoom", "blocks_room", ColKind.Bool),
+        new("resolvedAt", "resolved_at", ColKind.Time, Nullable: true),
+    ], ctx => Task.FromResult(string.IsNullOrWhiteSpace((string)ctx.Values["title"]!) ? "El título es obligatorio" : null));
+
+    /// <summary>Order matters only for readability; pull merges by version.</summary>
     public static readonly IReadOnlyDictionary<string, EntityDef> ByName =
-        new[] { Rooms }.ToDictionary(e => e.Name);
+        new[] { Rooms, Occupants, Contracts, Charges, Payments, MeterReadings, MaintenanceTickets }.ToDictionary(e => e.Name);
+
+    // ---------------- rules ----------------
 
     public static string? ValidateRoom(IReadOnlyDictionary<string, object?> v)
     {
@@ -58,6 +147,105 @@ public static class Entities
         if (v["blockStatus"] is string b && !RoomBlocks.Contains(b)) return "Estado de bloqueo inválido";
         return null;
     }
+
+    static async Task<string?> RoomRule(WriteContext ctx)
+    {
+        // Operators may only change the manual block (cleaning done, maintenance, ...).
+        if (!ctx.IsAdmin && (ctx.Existing is null || ctx.IsDelete || ChangedExcept(ctx, Rooms, "blockStatus", "updatedAt")))
+            return "Solo un administrador puede crear, editar o eliminar habitaciones";
+        if (ctx.IsDelete)
+        {
+            var open = await CountAsync(ctx,
+                "SELECT COUNT(*) FROM contracts WHERE room_id = @id AND deleted_at IS NULL AND status IN ('reserved','active')",
+                ("@id", ctx.Id));
+            return open > 0 ? "La habitación tiene un contrato o reserva vigente" : null;
+        }
+        return ValidateRoom(ctx.Values);
+    }
+
+    static async Task<string?> ContractRule(WriteContext ctx)
+    {
+        if (ctx.IsDelete) return "Los contratos no se eliminan; cancélalos";
+        var v = ctx.Values;
+        var start = (DateTime)v["startAt"]!;
+        var end = (DateTime?)v["endAt"];
+        var status = (string)v["status"]!;
+        if (end is not null && end <= start) return "La fecha de fin debe ser posterior al inicio";
+        if ((string)v["billingCycle"]! != "monthly" && end is null) return "Las estadías por noche u hora requieren fecha de fin";
+        if (status is not ("reserved" or "active")) return null;
+
+        // Lock the room: serializes every contract write for it, so overlap checks can't race.
+        string? block = null;
+        bool exists = false, deleted = false;
+        await using (var cmd = new MySqlCommand("SELECT block_status, deleted_at FROM rooms WHERE id = @r FOR UPDATE", ctx.Conn, ctx.Tx))
+        {
+            cmd.Parameters.AddWithValue("@r", v["roomId"]);
+            await using var r = await cmd.ExecuteReaderAsync();
+            if (await r.ReadAsync()) (exists, block, deleted) = (true, r.IsDBNull(0) ? null : r.GetString(0), !r.IsDBNull(1));
+        }
+        if (!exists || deleted) return "La habitación no existe";
+
+        var statusChanged = ctx.Existing?["status"] as string != status;
+        if (statusChanged && block is "maintenance" or "outOfService")
+            return "La habitación está bloqueada por mantenimiento o fuera de servicio";
+
+        if (status == "active" && await CountAsync(ctx,
+                "SELECT COUNT(*) FROM contracts WHERE room_id = @r AND id <> @id AND deleted_at IS NULL AND status = 'active'",
+                ("@r", v["roomId"]), ("@id", ctx.Id)) > 0)
+            return "La habitación ya está ocupada";
+
+        var overlaps = await CountAsync(ctx,
+            "SELECT COUNT(*) FROM contracts WHERE room_id = @r AND id <> @id AND deleted_at IS NULL " +
+            "AND status IN ('reserved','active') " +
+            "AND start_at < COALESCE(@end, '9999-12-31') AND COALESCE(end_at, '9999-12-31') > @start",
+            ("@r", v["roomId"]), ("@id", ctx.Id), ("@start", start), ("@end", end));
+        return overlaps > 0 ? "Se superpone con otro contrato o reserva de la habitación" : null;
+    }
+
+    static async Task<string?> LedgerRule(WriteContext ctx, string table, string voidsJson, string voidsCol)
+    {
+        if (ctx.IsDelete) return "Los registros contables no se eliminan; anúlalos";
+        if (ctx.Values[voidsJson] is not string target) return null;
+        if (!ctx.IsAdmin) return "Solo un administrador puede anular";
+        await using var cmd = new MySqlCommand(
+            $"SELECT contract_id, amount_cents, {voidsCol} FROM {table} WHERE id = @t FOR UPDATE", ctx.Conn, ctx.Tx);
+        cmd.Parameters.AddWithValue("@t", target);
+        await using var r = await cmd.ExecuteReaderAsync();
+        if (!await r.ReadAsync()) return "El registro a anular no existe";
+        if (r.GetString(0) != (string)ctx.Values["contractId"]! || r.GetInt64(1) != (long)ctx.Values["amountCents"]!)
+            return "La anulación debe ser del mismo contrato y monto";
+        if (!r.IsDBNull(2)) return "No se puede anular una anulación";
+        return null; // UNIQUE(voids_*_id) prevents voiding twice
+    }
+
+    static async Task<string?> MeterRule(WriteContext ctx)
+    {
+        if (ctx.IsDelete) return null;
+        var v = ctx.Values;
+        var cmd = new MySqlCommand(
+            "SELECT MAX(value_milli) FROM meter_readings WHERE room_id = @r AND meter = @m AND id <> @id " +
+            "AND deleted_at IS NULL AND read_at < @at", ctx.Conn, ctx.Tx);
+        cmd.Parameters.AddWithValue("@r", v["roomId"]);
+        cmd.Parameters.AddWithValue("@m", v["meter"]);
+        cmd.Parameters.AddWithValue("@id", ctx.Id);
+        cmd.Parameters.AddWithValue("@at", v["readAt"]);
+        await using (cmd)
+            return await cmd.ExecuteScalarAsync() is long prev && (long)v["valueMilli"]! < prev
+                ? "La lectura no puede ser menor que la anterior"
+                : null;
+    }
+
+    static bool ChangedExcept(WriteContext ctx, EntityDef e, params string[] allowed) =>
+        e.Cols.Any(c => !allowed.Contains(c.Json) && !Equals(ctx.Existing![c.Json], Normalize(c, ctx.Values[c.Json])));
+
+    static async Task<long> CountAsync(WriteContext ctx, string sql, params (string, object?)[] ps)
+    {
+        await using var cmd = new MySqlCommand(sql, ctx.Conn, ctx.Tx);
+        foreach (var (k, val) in ps) cmd.Parameters.AddWithValue(k, val);
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync());
+    }
+
+    // ---------------- JSON <-> DB ----------------
 
     /// <summary>Reads and type-checks every column from the app payload (trust boundary).</summary>
     public static Dictionary<string, object?> ReadPayload(EntityDef e, JsonElement payload)
@@ -92,4 +280,7 @@ public static class Entities
         ColKind.Bool => Convert.ToBoolean(dbValue),
         _ => dbValue,
     };
+
+    /// <summary>Parsed payload value -> same shape as <see cref="ToJson"/> (for comparisons).</summary>
+    public static object? Normalize(Col c, object? v) => v is DateTime d ? ToJson(c, d) : v;
 }

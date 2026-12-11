@@ -25,5 +25,23 @@ public static class Db
         await using var db = new MySqlConnection(connectionString);
         await db.OpenAsync();
         await new MySqlCommand(schema, db).ExecuteNonQueryAsync();
+
+        // Columns added after the first release (CREATE TABLE IF NOT EXISTS won't add them).
+        foreach (var (table, column, ddl) in Migrations)
+        {
+            await using var check = new MySqlCommand(
+                "SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = @t AND COLUMN_NAME = @c", db);
+            check.Parameters.AddWithValue("@t", table);
+            check.Parameters.AddWithValue("@c", column);
+            if (Convert.ToInt64(await check.ExecuteScalarAsync()) == 0)
+                await new MySqlCommand(ddl, db).ExecuteNonQueryAsync();
+        }
     }
+
+    static readonly (string Table, string Column, string Ddl)[] Migrations =
+    [
+        ("contracts", "due_day", "ALTER TABLE contracts ADD COLUMN due_day TINYINT NULL CHECK (due_day BETWEEN 1 AND 31)"),
+        ("payments", "charge_id",
+            "ALTER TABLE payments ADD COLUMN charge_id CHAR(36) NULL, ADD CONSTRAINT fk_payments_charge FOREIGN KEY (charge_id) REFERENCES charges (id)"),
+    ];
 }

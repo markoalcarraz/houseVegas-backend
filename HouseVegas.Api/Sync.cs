@@ -74,8 +74,6 @@ public static class Sync
             return new(m.IdempotencyKey, "conflict", cur, "Modificado en otro dispositivo",
                 await ReadRowAsync(conn, tx, e, m.EntityId));
 
-        if (current is not null && e.AppendOnly)
-            return new(m.IdempotencyKey, "rejected", Error: "Los registros contables no se modifican; anúlalos");
         var existing = current is null ? null : await ReadRowAsync(conn, tx, e, m.EntityId);
 
         // 3. Validate (trust boundary).
@@ -86,6 +84,9 @@ public static class Sync
             if ((string)values["id"]! != m.EntityId) throw new BadPayloadException("id no coincide con entityId");
         }
         catch (BadPayloadException ex) { return new(m.IdempotencyKey, "rejected", Error: ex.Message); }
+        if (existing is not null && e.AppendOnly &&
+            Entities.ChangedExcept(e, existing, values, [.. e.Mutable ?? [], "updatedAt"]))
+            return new(m.IdempotencyKey, "rejected", Error: "Los registros contables no se modifican; anúlalos");
         try
         {
             var ctx = new WriteContext(conn, tx, m.EntityId, values, existing, isAdmin, m.Op == "delete");

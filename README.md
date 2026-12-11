@@ -96,7 +96,10 @@ Fechas en UTC, dinero en céntimos (PEN), borrado lógico (`deleted_at`).
 - Contratos: sin superposición de reservas/contratos vigentes en la misma habitación (con bloqueo
   `FOR UPDATE` de la habitación), una sola ocupación activa, no ingresar a habitación bloqueada,
   estadías por noche/hora con fecha de fin.
-- Cargos y pagos: inmutables; anulación solo admin, mismo contrato y monto, una vez.
+- Cargos y pagos: inmutables (de un cargo solo se puede cambiar `due_date`, la prórroga); anulación
+  solo admin, mismo contrato y monto, una vez. Un pago puede apuntar a un cargo (`charge_id`) del mismo contrato.
+- Contratos: `due_day` (1–31) define el día de pago mensual.
+- Bases creadas antes de estas columnas se actualizan solas al arrancar (`Db.cs` → `ALTER TABLE` si faltan).
 - Lecturas: no menores que la anterior del mismo medidor.
 - Usuarios desactivados o con rol cambiado pierden el acceso en la siguiente petición.
 

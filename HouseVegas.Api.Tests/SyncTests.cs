@@ -85,10 +85,16 @@ public class SyncTests : IDisposable
         ["checkedInAt"] = null, ["checkedOutAt"] = null,
     });
 
-    static JsonElement Payment(string id, string contract, long amount, string? voids = null) => Json(new()
+    static JsonElement Payment(string id, string contract, long amount, string? voids = null, string? charge = null) => Json(new()
     {
         ["id"] = id, ["contractId"] = contract, ["amountCents"] = amount, ["method"] = "cash", ["paidAt"] = 1765000000000,
-        ["reference"] = "", ["voidsPaymentId"] = voids,
+        ["reference"] = "", ["voidsPaymentId"] = voids, ["chargeId"] = charge,
+    });
+
+    static JsonElement Charge(string id, string contract, long amount, long? due) => Json(new()
+    {
+        ["id"] = id, ["contractId"] = contract, ["type"] = "rent", ["period"] = "2027-02", ["amountCents"] = amount,
+        ["dueDate"] = due, ["description"] = "Alquiler", ["voidsChargeId"] = null,
     });
 
     async Task<List<MutationResult>> Push(HttpClient http, string device, params Mutation[] ms)
@@ -216,6 +222,19 @@ public class SyncTests : IDisposable
         Assert.Equal("applied", (await Push("dev1", M("payments", v, 0, Payment(v, contract, 50000, voids: p))))[0].Status);
         var v2 = Id();
         Assert.Equal("rejected", (await Push("dev1", M("payments", v2, 0, Payment(v2, contract, 50000, voids: p))))[0].Status);
+
+        // Charges: only the due date may change (prórroga); payments may target a charge of the same contract.
+        var ch = Id();
+        var created = await Push("dev1", M("charges", ch, 0, Charge(ch, contract, 50000, 1765000000000)));
+        Assert.Equal("applied", created[0].Status);
+        Assert.Equal("applied", (await Push("dev1", M("charges", ch, 0, Charge(ch, contract, 50000, 1766000000000))))[0].Status);
+        Assert.Equal("rejected", (await Push("dev1", M("charges", ch, 0, Charge(ch, contract, 1, 1766000000000))))[0].Status);
+        var p2 = Id();
+        Assert.Equal("applied", (await Push("dev1", M("payments", p2, 0, Payment(p2, contract, 20000, charge: ch))))[0].Status);
+        var (room2, contract2, p3) = (Id(), Id(), Id());
+        await Push("dev1", R(room2, 0, Room(room2, "503", 5)),
+            M("contracts", contract2, 0, Contract(contract2, room2, occ, d, null, "active", "monthly")));
+        Assert.Equal("rejected", (await Push("dev1", M("payments", p3, 0, Payment(p3, contract2, 100, charge: ch))))[0].Status);
 
         // Operator may change a room's block but not create rooms.
         var r2 = Id();

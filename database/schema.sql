@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS contracts (
   deposit_cents  BIGINT      NOT NULL DEFAULT 0 CHECK (deposit_cents >= 0),
   checked_in_at  DATETIME(3) NULL,
   checked_out_at DATETIME(3) NULL,
+  due_day        TINYINT     NULL CHECK (due_day BETWEEN 1 AND 31),   -- día de pago mensual (NULL = día de inicio)
   CONSTRAINT ck_contracts_range CHECK (end_at IS NULL OR end_at > start_at),
   CONSTRAINT fk_contracts_room     FOREIGN KEY (room_id)     REFERENCES rooms (id),
   CONSTRAINT fk_contracts_occupant FOREIGN KEY (occupant_id) REFERENCES occupants (id),
@@ -112,6 +113,8 @@ CREATE TABLE IF NOT EXISTS contracts (
 -- ---------- libro de cargos y pagos (solo inserciones) ----------
 -- Una corrección es una fila nueva con voids_*_id apuntando a la original.
 -- Saldo del contrato = Σ cargos no anulados − Σ pagos no anulados.
+-- Un pago puede apuntar a un cargo (charge_id); el resto se aplica al vencimiento más antiguo.
+-- Lo único editable de un cargo es due_date (prórroga).
 
 CREATE TABLE IF NOT EXISTS charges (
   id              CHAR(36)     PRIMARY KEY,
@@ -146,7 +149,9 @@ CREATE TABLE IF NOT EXISTS payments (
   paid_at          DATETIME(3)  NOT NULL,
   reference        VARCHAR(100) NOT NULL DEFAULT '',
   voids_payment_id CHAR(36)     NULL UNIQUE,
+  charge_id        CHAR(36)     NULL,                 -- cargo al que se aplica (NULL = al más antiguo)
   CONSTRAINT fk_payments_contract FOREIGN KEY (contract_id)      REFERENCES contracts (id),
+  CONSTRAINT fk_payments_charge   FOREIGN KEY (charge_id)        REFERENCES charges (id),
   CONSTRAINT fk_payments_voids    FOREIGN KEY (voids_payment_id) REFERENCES payments (id),
   INDEX ix_payments_contract (contract_id),
   INDEX ix_payments_version (version)
@@ -190,3 +195,7 @@ CREATE TABLE IF NOT EXISTS maintenance_tickets (
   INDEX ix_tickets_room_status (room_id, status),
   INDEX ix_tickets_version (version)
 );
+
+-- ---------- migraciones de bases existentes ----------
+-- CREATE TABLE IF NOT EXISTS no agrega columnas nuevas: Db.cs aplica los ALTER faltantes
+-- (contracts.due_day, payments.charge_id) consultando information_schema.

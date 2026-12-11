@@ -19,8 +19,9 @@ public record WriteContext(
     bool IsDelete);
 
 /// <param name="Rule">Returns an error message (-> "rejected") or null.</param>
-/// <param name="AppendOnly">Ledger rows: insert once, never modified.</param>
-public record EntityDef(string Name, Col[] Cols, Func<WriteContext, Task<string?>>? Rule = null, bool AppendOnly = false)
+/// <param name="AppendOnly">Ledger rows: insert once; afterwards only <paramref name="Mutable"/> fields may change.</param>
+public record EntityDef(string Name, Col[] Cols, Func<WriteContext, Task<string?>>? Rule = null, bool AppendOnly = false,
+    string[]? Mutable = null)
 {
     public string Table => Name;
 }
@@ -84,6 +85,7 @@ public static class Entities
         new("depositCents", "deposit_cents", ColKind.Int),
         new("checkedInAt", "checked_in_at", ColKind.Time, Nullable: true),
         new("checkedOutAt", "checked_out_at", ColKind.Time, Nullable: true),
+        new("dueDay", "due_day", ColKind.Int, Nullable: true),
     ], ContractRule);
 
     public static readonly EntityDef Charges = new("charges",
@@ -96,7 +98,7 @@ public static class Entities
         new("dueDate", "due_date", ColKind.Time, Nullable: true),
         new("description", "description", ColKind.Text),
         new("voidsChargeId", "voids_charge_id", ColKind.Text, Nullable: true),
-    ], ctx => LedgerRule(ctx, "charges", "voidsChargeId", "voids_charge_id"), AppendOnly: true);
+    ], ctx => LedgerRule(ctx, "charges", "voidsChargeId", "voids_charge_id"), AppendOnly: true, Mutable: ["dueDate"]);
 
     public static readonly EntityDef Payments = new("payments",
     [
@@ -107,7 +109,8 @@ public static class Entities
         new("paidAt", "paid_at", ColKind.Time),
         new("reference", "reference", ColKind.Text),
         new("voidsPaymentId", "voids_payment_id", ColKind.Text, Nullable: true),
-    ], ctx => LedgerRule(ctx, "payments", "voidsPaymentId", "voids_payment_id"), AppendOnly: true);
+        new("chargeId", "charge_id", ColKind.Text, Nullable: true),
+    ], PaymentRule, AppendOnly: true);
 
     public static readonly EntityDef MeterReadings = new("meter_readings",
     [
@@ -172,6 +175,7 @@ public static class Entities
         var status = (string)v["status"]!;
         if (end is not null && end <= start) return "La fecha de fin debe ser posterior al inicio";
         if ((string)v["billingCycle"]! != "monthly" && end is null) return "Las estadías por noche u hora requieren fecha de fin";
+        if (v["dueDay"] is long dd && dd is < 1 or > 31) return "El día de pago debe estar entre 1 y 31";
         if (status is not ("reserved" or "active")) return null;
 
         // Lock the room: serializes every contract write for it, so overlap checks can't race.
@@ -200,6 +204,17 @@ public static class Entities
             "AND start_at < COALESCE(@end, '9999-12-31') AND COALESCE(end_at, '9999-12-31') > @start",
             ("@r", v["roomId"]), ("@id", ctx.Id), ("@start", start), ("@end", end));
         return overlaps > 0 ? "Se superpone con otro contrato o reserva de la habitación" : null;
+    }
+
+    static async Task<string?> PaymentRule(WriteContext ctx)
+    {
+        if (await LedgerRule(ctx, "payments", "voidsPaymentId", "voids_payment_id") is { } error) return error;
+        if (ctx.Values["chargeId"] is not string chargeId) return null;
+        await using var cmd = new MySqlCommand("SELECT contract_id FROM charges WHERE id = @c", ctx.Conn, ctx.Tx);
+        cmd.Parameters.AddWithValue("@c", chargeId);
+        return await cmd.ExecuteScalarAsync() as string == (string)ctx.Values["contractId"]!
+            ? null
+            : "El cargo del pago no pertenece al mismo contrato";
     }
 
     static async Task<string?> LedgerRule(WriteContext ctx, string table, string voidsJson, string voidsCol)
@@ -236,7 +251,12 @@ public static class Entities
     }
 
     static bool ChangedExcept(WriteContext ctx, EntityDef e, params string[] allowed) =>
-        e.Cols.Any(c => !allowed.Contains(c.Json) && !Equals(ctx.Existing![c.Json], Normalize(c, ctx.Values[c.Json])));
+        ChangedExcept(e, ctx.Existing!, ctx.Values, allowed);
+
+    /// <summary>True if any column other than <paramref name="allowed"/> differs between the stored row and the payload.</summary>
+    public static bool ChangedExcept(EntityDef e, Dictionary<string, object?> existing, Dictionary<string, object?> values,
+        IEnumerable<string> allowed) =>
+        e.Cols.Any(c => !allowed.Contains(c.Json) && !Equals(existing[c.Json], Normalize(c, values[c.Json])));
 
     static async Task<long> CountAsync(WriteContext ctx, string sql, params (string, object?)[] ps)
     {

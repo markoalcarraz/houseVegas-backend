@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="HouseVegas.Api.Tests/HouseVegas.Api.Tests.csproj" />
+  <Project Path="HouseVegas.Api/HouseVegas.Api.csproj" />
+</Solution>
